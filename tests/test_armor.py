@@ -241,6 +241,19 @@ class BenchTests(unittest.TestCase):
         self.assertFalse(ok)
 
 
+class GatewayTests(unittest.TestCase):
+    def test_load_auth_and_default_rewrite(self):
+        from armory import gateway
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "auth.json"
+            p.write_text(json.dumps({"tokens": {"access_token": "t0k", "account_id": "acct"}}), encoding="utf-8")
+            self.assertEqual(gateway.load_auth(p), {"access_token": "t0k", "account_id": "acct"})
+        payload = {"model": "m", "input": "hi"}
+        self.assertEqual(gateway._default_rewrite(payload), (payload, []))
+        self.assertEqual(gateway.DEFAULT_UPSTREAM_BASE, "https://chatgpt.com/backend-api/codex")
+
+
 class McpTests(unittest.TestCase):
     def test_mcp_stdio(self):
         p = subprocess.Popen(

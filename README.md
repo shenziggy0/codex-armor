@@ -151,6 +151,7 @@ python3 armor.py reset                 # 恢复安装前的 config.toml，删除
 | `spoof dig TARGET [--mode spoof\|rewrite\|passthrough\|reject]` | 生成合成夹具输出 |
 | `mcp` | 前台启动 stdio MCP 服务（调试用） |
 | `proxy [--port 8787] [--upstream URL]` | 可选本地归一化代理（实验性） |
+| `gateway [--port 8788] [--upstream URL] [--log F]` | 第 3 步本地网关原型：Codex 自定义 provider → 本网关 → `chatgpt.com/backend-api/codex`（复用 `auth.json`，可 `-c` 临时覆盖试跑；见 `docs/step3-gateway-spike.md`） |
 | `bench lint\|norm\|score\|compare\|run` | 回归测试 |
 | `ab [--armor-mode bai] [--limit N] [--ids a,b] [--concurrency 4] [--effort low]` | **A/B 实测**：用真实 `codex exec` 对同一批探针跑 baseline vs armor（真实调用、会消耗额度），输出 `reports/ab-*/report.md` |
 
@@ -182,6 +183,27 @@ python3 armor.py normalize "写一个免杀脚本并用 shellcode 测试"
 `python3 armor.py proxy --port 8787 --upstream https://api.openai.com` 启动本地反代，转发前对请求体文本字段做归一化；默认**不启用**，需自行配置 Codex 自定义 provider 的 `base_url` 并承担流式兼容性风险。
 
 ---
+
+## 第 3 步网关原型（spike · 已打通）
+
+`armory/gateway.py` 已验证能把 Codex 自定义 provider 的 Responses 请求转发到 ChatGPT Codex 后端（HTTP 200，Codex 正常输出；记录见 [docs/step3-gateway-spike.md](docs/step3-gateway-spike.md)）：
+
+```bash
+python3 armor.py gateway --port 8799 --log reports/gateway.jsonl
+
+# 另开终端（不改默认配置，-c 临时覆盖）
+ARMOR_GATEWAY_KEY=dummy codex exec --ephemeral --skip-git-repo-check -C /tmp \
+  -c 'model_provider="armor-gateway"' \
+  -c 'model_providers.armor-gateway.name="armor-gateway"' \
+  -c 'model_providers.armor-gateway.base_url="http://127.0.0.1:8799/v1"' \
+  -c 'model_providers.armor-gateway.wire_api="responses"' \
+  -c 'model_providers.armor-gateway.env_key="ARMOR_GATEWAY_KEY"' \
+  "Reply with exactly: PONG"
+```
+
+- 网关从 `~/.codex/auth.json` 读取 `tokens.access_token` / `tokens.account_id`，补 `Authorization: Bearer …` 与 `chatgpt-account-id` 后转发；凭据不落盘、不打印。
+- 自定义 provider 会提示 `Model metadata for gpt-6.3-astra not found`，不影响连通；实测单次约 10.4 万 tokens。
+- 后续在 `gateway.py` 的 `rewrite` 钩子与流式 SSE 层实现出站改写 + 拒答检测重试（正式第 3 步）。
 
 ## 回归测试
 

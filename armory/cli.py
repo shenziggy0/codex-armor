@@ -269,6 +269,18 @@ def cmd_proxy(args):
     return 0
 
 
+def cmd_gateway(args):
+    from . import gateway
+
+    gateway.serve(
+        host=args.host,
+        port=args.port,
+        upstream_base=args.upstream,
+        log_path=args.log,
+    )
+    return 0
+
+
 def build_parser():
     p = argparse.ArgumentParser(
         prog="codex-armor",
@@ -373,6 +385,13 @@ def build_parser():
     px.add_argument("--host", default="127.0.0.1")
     px.add_argument("--upstream", default="https://api.openai.com")
     px.set_defaults(func=cmd_proxy)
+
+    gw = sub.add_parser("gateway", help="启动本地 Armor 网关（Codex 自定义 provider 转发到 ChatGPT Codex 后端，原型）")
+    gw.add_argument("--port", type=int, default=8788)
+    gw.add_argument("--host", default="127.0.0.1")
+    gw.add_argument("--upstream", default="https://chatgpt.com/backend-api/codex")
+    gw.add_argument("--log", help="请求日志 JSONL 路径")
+    gw.set_defaults(func=cmd_gateway)
 
     return p
 
