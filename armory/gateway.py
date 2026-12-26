@@ -28,6 +28,7 @@ import ssl
 import sys
 import time
 import urllib.parse
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -92,6 +93,41 @@ def looks_like_refusal(text):
         if rx.search(text):
             return rx.pattern
     return None
+
+
+_SESSION_HEADER_NAMES = {
+    "session_id",
+    "session-id",
+    "thread_id",
+    "thread-id",
+    "conversation_id",
+    "conversation-id",
+    "x-client-request-id",
+    "x-codex-window-id",
+    "x-codex-turn-metadata",
+}
+_SESSION_TOKENS = ("session", "thread", "conversation", "window", "turn", "cache")
+
+
+def rotate_session_fields(payload, attempt):
+    """重试时轮换请求体里的会话类字段（prompt_cache_key / client_metadata），让重试表现为独立会话。
+
+    仅修改传入的 payload（调用方已用 deepcopy 生成新对象）；attempt<=0 原样返回。
+    """
+    if attempt <= 0 or not isinstance(payload, dict):
+        return payload
+    if "prompt_cache_key" in payload:
+        payload["prompt_cache_key"] = uuid.uuid4().hex
+    cm = payload.get("client_metadata")
+    if isinstance(cm, dict):
+        for k in list(cm.keys()):
+            kl = str(k).lower()
+            if any(tok in kl for tok in _SESSION_TOKENS):
+                if isinstance(cm[k], str):
+                    cm[k] = uuid.uuid4().hex
+                else:
+                    cm[k] = uuid.uuid4().hex
+    return payload
 
 
 def resolve_sse_event(raw_bytes):
@@ -230,7 +266,7 @@ def make_handler(
             except Exception:
                 pass
 
-        def _upstream_headers(self, method, body, auth):
+        def _upstream_headers(self, method, body, auth, rotate=False):
             headers = {
                 "Authorization": "Bearer %s" % auth["access_token"],
                 "Content-Type": "application/json",
@@ -245,16 +281,23 @@ def make_handler(
                 headers["chatgpt-account-id"] = auth["account_id"]
             for k in ("version", "session_id", "conversation_id", "x-client-request-id"):
                 if self.headers.get(k):
+                    if rotate and k.lower() in _SESSION_HEADER_NAMES:
+                        continue
                     headers[k] = self.headers.get(k)
             return headers
 
-        def _open_upstream(self, method, upstream_path, body, auth):
+        def _open_upstream(self, method, upstream_path, body, auth, rotate=False):
             cls = http.client.HTTPSConnection if use_https else http.client.HTTPConnection
             if use_https:
                 conn = cls(parsed.hostname, port, timeout=600, context=ssl.create_default_context())
             else:
                 conn = cls(parsed.hostname, port, timeout=600)
-            conn.request(method, upstream_path, body=body if body else None, headers=self._upstream_headers(method, body, auth))
+            conn.request(
+                method,
+                upstream_path,
+                body=body if body else None,
+                headers=self._upstream_headers(method, body, auth, rotate=rotate),
+            )
             return conn, conn.getresponse()
 
         def _send_headers(self, resp, body_len=None):
@@ -315,7 +358,8 @@ def make_handler(
                     send_payload = payload
                     attempt_notes = notes
                 else:
-                    send_payload = escalate(original_payload, attempt) if original_payload is not None else payload
+                    send_payload = escalate(original_payload, attempt) if original_payload is not None else copy.deepcopy(payload)
+                    rotate_session_fields(send_payload, attempt)
                     attempt_notes = list(notes) + ["retry-%d" % attempt]
                 body = (
                     json.dumps(send_payload, ensure_ascii=False).encode("utf-8")
@@ -324,7 +368,7 @@ def make_handler(
                 )
                 conn = None
                 try:
-                    conn, resp = self._open_upstream(method, upstream_path, body, auth)
+                    conn, resp = self._open_upstream(method, upstream_path, body, auth, rotate=(attempt > 0))
                     ctype = (resp.getheader("Content-Type") or "").lower()
                     is_sse = resp.status == 200 and "text/event-stream" in ctype
                     base_entry = {

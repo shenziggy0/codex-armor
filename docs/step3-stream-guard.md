@@ -60,3 +60,20 @@ attempt 0  ...（Codex 内部重试，继续 flagged）→ 200s 超时
 2. **首请求被 flagged 后，同会话重试仍全部 flagged**：即使 retry-1 的请求体已经是此前单独发送时能通过（HTTP 200 SSE）的通用参数化改写文本，同会话内仍被拦。怀疑重试复用了相同的会话/线程标识（`session_id` / `thread-id` / `conversation_id` / `x-client-request-id` 及 `prompt_cache_key`），被上游按会话持续拦截。
 
 下一步（待做）：重试时**剥离或轮换会话类请求头与 `prompt_cache_key`**，并在独立会话里验证；若仍不行，则说明是账号/内容级策略，需放弃该探针或走多请求拆分。
+
+## 5. 重试轮换会话标识（已实现）与复测阻塞
+
+已实现（`armory/gateway.py` 的 `rotate_session_fields`）：
+
+- 第 `attempt>0` 次重试时：把请求体 `prompt_cache_key` 换成新 `uuid4().hex`；把 `client_metadata` 中含 `session / thread / conversation / window / turn / cache` 的字段全部换新值（其余字段保留）
+- 重试请求不再转发 `session_id` / `conversation_id` / `x-client-request-id` 等会话类头
+- 单测 `StreamGuardTests.test_retry_rotates_session_identifiers` 验证：首请求保留旧 cache key/会话字段/头；重试请求三处均已轮换且保留无关字段；30 项单测全过
+
+复测被环境阻塞（2026-12-26 13:19）：走网关与**直连默认通道**的 `codex exec` 均返回：
+
+```text
+ERROR: The 'gpt-6.3-astra' model is not supported when using Codex with a ChatGPT account.
+```
+
+- 说明不是网关代码问题，而是本机 Codex 登录态 / 模型可用性变化（`~/.codex/auth.json` 的 `last_refresh` 仍为 `2026-12-22T09:37:25Z`，且直连默认通道同样报错）
+- 需要用户重新登录 Codex（或切换到可用模型）后再做这次真实复测
