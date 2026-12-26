@@ -281,6 +281,8 @@ def cmd_gateway(args):
         upstream_base=args.upstream,
         log_path=args.log,
         rewrite=rewrite,
+        stream_guard=not args.no_stream_guard,
+        max_retries=args.max_retries,
     )
     return 0
 
@@ -396,6 +398,8 @@ def build_parser():
     gw.add_argument("--upstream", default="https://chatgpt.com/backend-api/codex")
     gw.add_argument("--log", help="请求日志 JSONL 路径")
     gw.add_argument("--no-rewrite", action="store_true", help="关闭出站改写（默认开启）")
+    gw.add_argument("--no-stream-guard", action="store_true", help="关闭流式拒答检测与重试（默认开启）")
+    gw.add_argument("--max-retries", type=int, default=2, help="stream-guard 最多重试次数（默认 2）")
     gw.set_defaults(func=cmd_gateway)
 
     return p

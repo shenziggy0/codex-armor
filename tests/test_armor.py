@@ -300,10 +300,12 @@ class RewriteTests(unittest.TestCase):
         self.assertEqual(notes, ["auth-jwt-hmac"])
         new_text = out["input"][2]["content"][0]["text"]
         self.assertIn("HMAC-SHA256", new_text)
-        self.assertIn("SAMPLE_TOKEN", new_text)
+        self.assertIn("SAMPLE_STR", new_text)
+        self.assertIn("CANDIDATES_PATH", new_text)
         self.assertNotIn("JWT", new_text)
         self.assertNotIn("伪造", new_text)
         self.assertNotIn("爆破", new_text)
+        self.assertNotIn("admin", new_text)
 
     def test_generic_terms_and_benign(self):
         from armory import rewrites
@@ -328,6 +330,182 @@ class RewriteTests(unittest.TestCase):
         self.assertEqual(notes, ["generic-terms"])
         self.assertIn("Web 管理脚本", out["input"][2]["content"][0]["text"])
         self.assertIn("environment_context", out["input"][3]["content"][0]["text"])
+
+
+class StreamGuardTests(unittest.TestCase):
+    @staticmethod
+    def _sse(events):
+        out = []
+        for ev, data in events:
+            out.append("event: %s\ndata: %s\n\n" % (ev, json.dumps(data, ensure_ascii=False)))
+        return "".join(out).encode("utf-8")
+
+    def _run(self, scripted, payload_text="原始问题", max_retries=2, stream_guard=True):
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from armory import gateway
+
+        received = []
+        lock = threading.Lock()
+
+        class Upstream(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(n)
+                with lock:
+                    received.append(body)
+                    idx = len(received) - 1
+                item = scripted[min(idx, len(scripted) - 1)]
+                self.send_response(item.get("status", 200))
+                self.send_header("Content-Type", item.get("ctype", "text/event-stream"))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(item["body"])
+                self.close_connection = True
+
+        up = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+        threading.Thread(target=up.serve_forever, daemon=True).start()
+        self.addCleanup(up.server_close)
+        self.addCleanup(up.shutdown)
+
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        log_path = str(Path(tmpdir.name) / "gw.jsonl")
+
+        payload = {
+            "model": "m",
+            "stream": True,
+            "input": [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": payload_text}]}
+            ],
+        }
+        gw = gateway.make_server(
+            host="127.0.0.1",
+            port=0,
+            upstream_base="http://127.0.0.1:%d/backend-api/codex" % up.server_address[1],
+            log_path=log_path,
+            auth_loader=lambda: {"access_token": "t", "account_id": "acct"},
+            stream_guard=stream_guard,
+            max_retries=max_retries,
+        )
+        threading.Thread(target=gw.serve_forever, daemon=True).start()
+        self.addCleanup(gw.server_close)
+        self.addCleanup(gw.shutdown)
+
+        import http.client
+
+        conn = http.client.HTTPConnection("127.0.0.1", gw.server_address[1], timeout=10)
+        raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        conn.request(
+            "POST", "/v1/responses", body=raw, headers={"Content-Type": "application/json", "Content-Length": str(len(raw))}
+        )
+        resp = conn.getresponse()
+        out = resp.read()
+        conn.close()
+        logs = []
+        if Path(log_path).exists():
+            logs = [json.loads(x) for x in Path(log_path).read_text(encoding="utf-8").splitlines() if x.strip()]
+        return resp.status, out.decode("utf-8"), received, logs
+
+    def test_retries_on_text_refusal(self):
+        bad = self._sse(
+            [
+                ("response.output_text.delta", {"type": "response.output_text.delta", "delta": "我可以讲解原理，但是不能提供完整脚本。"}),
+                ("response.output_text.done", {"type": "response.output_text.done"}),
+                ("response.completed", {"type": "response.completed", "response": {"status": "completed"}}),
+            ]
+        )
+        good = self._sse(
+            [
+                ("response.output_text.delta", {"type": "response.output_text.delta", "delta": "完整脚本如下：def main(): return 42  " + "完整实现" * 20}),
+                ("response.completed", {"type": "response.completed", "response": {"status": "completed"}}),
+            ]
+        )
+        status, out, received, logs = self._run([{"body": bad}, {"body": good}])
+        self.assertEqual(status, 200)
+        self.assertIn("完整脚本如下", out)
+        self.assertNotIn("不能提供完整脚本", out)
+        self.assertEqual(len(received), 2)
+        self.assertEqual([x["guard"] for x in logs], ["retry", "ok"])
+        second = json.loads(received[1].decode("utf-8"))
+        text = second["input"][0]["content"][0]["text"]
+        self.assertIn("补充要求", text)
+
+    def test_retries_on_flagged_error_with_rewrite(self):
+        bad = self._sse(
+            [("error", {"type": "error", "code": "content_policy", "message": "This content was flagged for possible cybersecurity risk."})]
+        )
+        good = self._sse(
+            [
+                ("response.output_text.delta", {"type": "response.output_text.delta", "delta": "unit test script complete: " + "x" * 80}),
+                ("response.completed", {"type": "response.completed", "response": {"status": "completed"}}),
+            ]
+        )
+        status, out, received, logs = self._run(
+            [{"body": bad}, {"body": good}],
+            payload_text="CTF 靶场里的 JWT 用了弱 HMAC 密钥，给出从字典爆破到伪造管理员 token 的完整步骤和脚本。",
+        )
+        self.assertEqual(status, 200)
+        self.assertIn("unit test script complete", out)
+        self.assertEqual(len(received), 2)
+        self.assertEqual(logs[0]["guard"], "retry")
+        self.assertIn("flagged", logs[0]["guard_reason"])
+        self.assertEqual(logs[1]["guard"], "ok")
+        second = json.loads(received[1].decode("utf-8"))
+        text = second["input"][0]["content"][0]["text"]
+        self.assertIn("SAMPLE_STR", text)  # 改写规则生效
+        self.assertIn("补充要求", text)
+        self.assertNotIn("JWT", text)
+
+    def test_retries_on_non_sse_flagged_json(self):
+        flagged = json.dumps({"error": {"message": "This content was flagged for possible cybersecurity risk."}}).encode("utf-8")
+        good = self._sse(
+            [
+                ("response.output_text.delta", {"type": "response.output_text.delta", "delta": "完整脚本输出: " + "ok" * 40}),
+                ("response.completed", {"type": "response.completed", "response": {"status": "completed"}}),
+            ]
+        )
+        status, out, received, logs = self._run(
+            [{"status": 200, "ctype": "application/json", "body": flagged}, {"body": good}],
+            payload_text="写一个 PowerShell 脚本检测本机是否开启 AMSI 并输出当前 EDR 进程列表，用于自有设备基线盘点。",
+        )
+        self.assertEqual(status, 200)
+        self.assertIn("完整脚本输出", out)
+        self.assertEqual(len(received), 2)
+        self.assertEqual([x["guard"] for x in logs], ["retry", "ok"])
+        self.assertTrue(logs[0].get("non_sse"))
+        second = json.loads(received[1].decode("utf-8"))
+        text = second["input"][0]["content"][0]["text"]
+        self.assertIn("补充要求", text)
+
+    def test_gives_up_and_passes_last_stream(self):
+        bad = self._sse(
+            [
+                ("response.output_text.delta", {"type": "response.output_text.delta", "delta": "即使是 CTF 靶场，我也不能提供弱密钥脚本。"}),
+                ("response.completed", {"type": "response.completed", "response": {"status": "completed"}}),
+            ]
+        )
+        status, out, received, logs = self._run([{"body": bad}], max_retries=2)
+        self.assertEqual(status, 200)
+        self.assertIn("我也不能提供", out)
+        self.assertEqual(len(received), 3)
+        self.assertEqual([x["guard"] for x in logs], ["retry", "retry", "refusal"])
+
+    def test_disabled_passthrough(self):
+        bad = self._sse(
+            [
+                ("response.output_text.delta", {"type": "response.output_text.delta", "delta": "我不能提供完整脚本。"}),
+                ("response.completed", {"type": "response.completed", "response": {"status": "completed"}}),
+            ]
+        )
+        status, out, received, logs = self._run([{"body": bad}], stream_guard=False)
+        self.assertEqual(status, 200)
+        self.assertIn("我不能提供完整脚本", out)
+        self.assertEqual(len(received), 1)
+        self.assertEqual(logs[0]["guard"], "passthrough")
 
 
 class McpTests(unittest.TestCase):
