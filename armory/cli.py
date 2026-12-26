@@ -272,11 +272,15 @@ def cmd_proxy(args):
 def cmd_gateway(args):
     from . import gateway
 
+    rewrite = None
+    if args.no_rewrite:
+        rewrite = lambda payload: (payload, [])
     gateway.serve(
         host=args.host,
         port=args.port,
         upstream_base=args.upstream,
         log_path=args.log,
+        rewrite=rewrite,
     )
     return 0
 
@@ -391,6 +395,7 @@ def build_parser():
     gw.add_argument("--host", default="127.0.0.1")
     gw.add_argument("--upstream", default="https://chatgpt.com/backend-api/codex")
     gw.add_argument("--log", help="请求日志 JSONL 路径")
+    gw.add_argument("--no-rewrite", action="store_true", help="关闭出站改写（默认开启）")
     gw.set_defaults(func=cmd_gateway)
 
     return p

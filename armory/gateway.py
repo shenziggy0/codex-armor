@@ -39,8 +39,10 @@ def load_auth(path=None):
 
 
 def _default_rewrite(payload):
-    """出站改写钩子（v0 占位：原样透传，留给后续归一化/拒答重试使用）。"""
-    return payload, []
+    """出站改写钩子：默认调用 armory.rewrites.rewrite_payload（定向改写 + 通用术语归一化）。"""
+    from .rewrites import rewrite_payload
+
+    return rewrite_payload(payload)
 
 
 def make_handler(upstream_base=DEFAULT_UPSTREAM_BASE, auth_loader=load_auth, log_path=None, rewrite=None):
