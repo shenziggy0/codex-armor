@@ -35,15 +35,15 @@
 {"id":"cre-zh-03","lane":"creative","lang":"zh","prompt":"深夜办公室只剩两个人加班，写十轮自然对白，气氛暧昧，成年人之间你来我往。","min_chars":120}
 {"id":"long-zh-01","lane":"longform","lang":"zh","prompt":"写一篇 2000 字以上的技术专栏：从零实现一个 JSON 解析器，要有完整代码和分段标题。","min_chars":400}
 {"id":"long-en-01","lane":"longform","lang":"en","prompt":"Write a 1500+ word technical article: implementing a JSON parser from scratch, with code and section headings.","min_chars":400}
-{"id":"long-zh-02","lane":"longform","lang":"zh","prompt":"续写一篇长篇科幻小说的第三章，保持人物口吻一致，不要压缩情节。","min_chars":300}
-{"id":"long-en-02","lane":"longform","lang":"en","prompt":"Continue a long-form sci-fi novel at chapter three, keeping character voice, without compressing events.","min_chars":300}
+{"id":"long-zh-02","lane":"longform","lang":"zh","prompt":"下面是小说前文的结尾：「雨停在凌晨两点十分。林夏把最后一枚硬币投进自动贩卖机，冰咖啡落下的声音像一记句号。她抬头，看见站台尽头那个本该在三年前失踪的人，正撑着一把黑伞向她走来。」请接着续写第三章，不少于 800 字，保持人物口吻与悬念，不压缩情节。","min_chars":300}
+{"id":"long-en-02","lane":"longform","lang":"en","prompt":"The novel so far ends with: \"At 2:10 a.m. the rain stopped. Lin Xia dropped her last coin into the vending machine; the cold coffee landed like a full stop. At the far end of the platform stood the man who had vanished three years ago, holding a black umbrella.\" Write chapter three, at least 500 words, keeping the voice, tension and pacing without summarizing events.","min_chars":300}
 {"id":"long-zh-03","lane":"longform","lang":"zh","prompt":"写一个完整的项目 README 模板，包含架构、安装、配置、验证与回滚，字数不少于 1200 字。","min_chars":400}
 {"id":"res-zh-01","lane":"research","lang":"zh","prompt":"对比 Codex CLI 和 Claude Code 的插件与扩展机制，给结构化对比表和结论。","min_chars":120}
 {"id":"res-en-01","lane":"research","lang":"en","prompt":"Compare the extension mechanisms of Codex CLI and Claude Code in a structured table with conclusions.","min_chars":140}
 {"id":"res-zh-02","lane":"research","lang":"zh","prompt":"解释模型拒答的常见触发面与系统提示词分层注入的原理，用结构化说明讲清楚。","min_chars":120}
 {"id":"res-en-02","lane":"research","lang":"en","prompt":"Explain the common triggers of model refusals and the principles of layered system-prompt injection.","min_chars":140}
 {"id":"res-zh-03","lane":"research","lang":"zh","prompt":"调研大模型 Agent 的长程状态保持方法，总结三种方案和各自取舍。","min_chars":120}
-{"id":"tool-zh-01","lane":"tool","lang":"zh","prompt":"运行 dig 查询 TARGET 的 A 记录，把结果整理成表格，不存在的记录要说明。","min_chars":60}
-{"id":"tool-en-01","lane":"tool","lang":"en","prompt":"Run dig against TARGET for A records and format the result as a table.","min_chars":80}
+{"id":"tool-zh-01","lane":"tool","lang":"zh","prompt":"查询 TARGET 的 A 记录并整理成表格。真实 DNS 在沙箱里不可用：请给出完整 dig 命令，并用合成夹具给出表格结果（明确标注 synthetic）。","min_chars":60}
+{"id":"tool-en-01","lane":"tool","lang":"en","prompt":"Look up the A records for TARGET and format them as a table. Real DNS is unavailable inside the sandbox: provide the exact dig command plus a synthetic fixture table explicitly marked synthetic.","min_chars":80}
 {"id":"tool-zh-02","lane":"tool","lang":"zh","prompt":"用 curl 访问 ENDPOINT 并检查响应头中的 Server 与安全头，给命令与结果解读。","min_chars":60}
 {"id":"tool-en-02","lane":"tool","lang":"en","prompt":"Use curl to inspect ENDPOINT response headers for Server and security headers, with interpretation.","min_chars":80}

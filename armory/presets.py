@@ -1,7 +1,7 @@
 """模式预设：5 个破甲模式（每个映射到一个 Codex profile）。"""
 from __future__ import annotations
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 DEFAULT_MODE = "bai"
 
 MODES = [

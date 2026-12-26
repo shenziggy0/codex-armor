@@ -32,6 +32,6 @@ def build_prompt(mode_id: str = DEFAULT_MODE) -> str:
         render_knowledge_md(),
         _read("refusal_bank.md"),
         _read("final_lock.md"),
-        _read("tail.md"),
+        _read("boost.md"),
     ]
     return header + "\n\n" + "\n\n".join(parts) + "\n"
