@@ -6,3 +6,5 @@ bench-responses*.jsonl
 run.jsonl
 summary.json
 .venv/
+reports/*/results.jsonl
+reports/pilot/

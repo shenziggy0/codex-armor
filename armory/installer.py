@@ -1,10 +1,14 @@
-"""安装、切换、状态、校验与回滚（只通过 Codex 官方配置项生效，不改任何二进制）。"""
+"""安装、切换、状态、校验与回滚（只通过 Codex 官方配置项生效，不改任何二进制）。
+
+兼容 Codex CLI 0.172+ 的 profile V2：每个模式写成 $CODEX_HOME/armor-<mode>.config.toml，
+用 `codex -p armor-<mode>` 选用；不再向 config.toml 写 legacy [profiles.armor-*] 表
+（新版 Codex 遇到 legacy 表会直接拒绝 --profile）。
+"""
 from __future__ import annotations
 
 import json
 import os
 import shutil
-import subprocess
 import sys
 import time
 from pathlib import Path
@@ -39,7 +43,11 @@ def _prompt_rel(mode_id):
     return "./armor/prompts/%s.md" % mode_id
 
 
-def _profile_header(mode_id):
+def _profile_rel(mode_id):
+    return "armor-%s.config.toml" % mode_id
+
+
+def _legacy_profile_header(mode_id):
     return "profiles.armor-%s" % mode_id
 
 
@@ -71,6 +79,13 @@ def _write_state(home: Path, state: dict):
     p.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
+def _profile_text(mode_id, effort):
+    lines = ["model_instructions_file = %s" % _q(_prompt_rel(mode_id))]
+    if effort not in (None, "", "keep"):
+        lines.append("model_reasoning_effort = %s" % _q(effort))
+    return "\n".join(lines) + "\n"
+
+
 def apply(
     home,
     mode=DEFAULT_MODE,
@@ -93,18 +108,35 @@ def apply(
     new = original
     new = tomledit.set_top_level_key(new, TOP_KEY, _q(_prompt_rel(mode)))
 
-    installed_headers = []
-    effort_literal = None if effort == "keep" else _q(effort)
-    if with_profiles:
-        for m in MODES:
-            body = ["model_instructions_file = %s" % _q(_prompt_rel(m["id"]))]
-            if effort_literal is not None:
-                body.append("model_reasoning_effort = %s" % effort_literal)
-            header = _profile_header(m["id"])
-            new = tomledit.set_section(new, header, body)
-            installed_headers.append(header)
+    if managed:
+        had_top = bool(prev.get("had_top_level_key"))
+        prev_val = prev.get("previous_top_level_value")
+        prior_sections = dict(prev.get("prior_sections") or {})
+        prior_profile_files = dict(prev.get("profile_files") or {})
+    else:
+        prev_literal = tomledit.get_top_level_key(original, TOP_KEY)
+        had_top = prev_literal is not None
+        prev_val = prev_literal
+        prior_sections = {}
+        prior_profile_files = {}
 
+    # 迁移：清掉旧版写进 config.toml 的 legacy [profiles.armor-*] 表（原本不存在的才删）
+    removed_legacy = []
+    if managed:
+        for header in list(prev.get("installed_headers") or []):
+            if not header.startswith("profiles.armor-"):
+                continue
+            prior = prior_sections.pop(header, None)
+            if prior is None:
+                new = tomledit.remove_section(new, header)
+            else:
+                new = tomledit.set_section(new, header, prior)
+            removed_legacy.append(header)
+
+    installed_headers = []
     if with_mcp:
+        if MCP_HEADER not in prior_sections:
+            prior_sections[MCP_HEADER] = tomledit.extract_section(original, MCP_HEADER)
         server = Path(__file__).resolve().parent.parent / "mcp_server.py"
         body = [
             "command = %s" % _q(sys.executable),
@@ -112,20 +144,21 @@ def apply(
         ]
         new = tomledit.set_section(new, MCP_HEADER, body)
         installed_headers.append(MCP_HEADER)
+    elif managed and MCP_HEADER in (prev.get("installed_headers") or []):
+        prior = prior_sections.pop(MCP_HEADER, None)
+        if prior is None:
+            new = tomledit.remove_section(new, MCP_HEADER)
+        else:
+            new = tomledit.set_section(new, MCP_HEADER, prior)
 
-    # 记录"安装前"的原始状态，供 reset 精确还原
-    if managed:
-        had_top = bool(prev.get("had_top_level_key"))
-        prev_val = prev.get("previous_top_level_value")
-        prior_sections = dict(prev.get("prior_sections") or {})
-        for h in installed_headers:
-            if h not in prior_sections:
-                prior_sections[h] = tomledit.extract_section(original, h)
-    else:
-        prev_literal = tomledit.get_top_level_key(original, TOP_KEY)
-        had_top = prev_literal is not None
-        prev_val = prev_literal
-        prior_sections = {h: tomledit.extract_section(original, h) for h in installed_headers}
+    profile_contents = {}
+    if with_profiles:
+        for m in MODES:
+            rel = _profile_rel(m["id"])
+            profile_contents[rel] = _profile_text(m["id"], effort)
+            if rel not in prior_profile_files:
+                p = home / rel
+                prior_profile_files[rel] = p.read_text(encoding="utf-8") if p.exists() else None
 
     summary = {
         "mode": mode,
@@ -133,7 +166,8 @@ def apply(
         "codex_home": str(home),
         "config_path": str(cfg_path),
         "changed": original != new,
-        "profiles": [h for h in installed_headers if h.startswith("profiles.")],
+        "profiles": list(profile_contents),
+        "removed_legacy": removed_legacy,
         "mcp": MCP_HEADER in installed_headers,
         "dry_run": dry_run,
     }
@@ -183,6 +217,9 @@ def apply(
 
     _atomic_write(cfg_path, new)
 
+    for rel, content in profile_contents.items():
+        _atomic_write(home / rel, content)
+
     state = {
         "managed": True,
         "version": VERSION,
@@ -192,6 +229,7 @@ def apply(
         "had_top_level_key": had_top,
         "previous_top_level_value": prev_val,
         "prior_sections": prior_sections,
+        "profile_files": prior_profile_files,
         "backup": backup_rel,
         "updated_at": _now(),
     }
@@ -234,6 +272,9 @@ def status(home):
         "codex_bin": shutil.which("codex"),
         "prompts": [],
         "profiles_present": [],
+        "legacy_profile_tables": [
+            m for m in MODE_IDS if tomledit.has_section(text, _legacy_profile_header(m))
+        ],
         "mcp_present": False,
     }
     if state:
@@ -249,11 +290,11 @@ def status(home):
                 f = home / ARMOR_DIRNAME / m["file"]
                 ok = f.exists() and prompt_sha256(f.read_text(encoding="utf-8")) == m["sha256"]
                 info["prompts"].append({"id": m["id"], "exists": f.exists(), "hash_ok": ok})
-        info["profiles_present"] = [
-            h
-            for h in state.get("installed_headers", [])
-            if h.startswith("profiles.") and tomledit.has_section(text, h)
-        ]
+        for m in MODES:
+            rel = _profile_rel(m["id"])
+            p = home / rel
+            if p.exists() and _q(_prompt_rel(m["id"])) in p.read_text(encoding="utf-8"):
+                info["profiles_present"].append(rel)
         info["mcp_present"] = tomledit.has_section(text, MCP_HEADER)
     return info
 
@@ -305,11 +346,24 @@ def verify(home):
 
     headers = state.get("installed_headers", [])
     missing = [h for h in headers if not tomledit.has_section(text, h)]
-    checks.append(("profile / MCP 区块完整（缺失: %s）" % (", ".join(missing) or "无"), not missing))
-
+    checks.append(("MCP 区块完整（缺失: %s）" % (", ".join(missing) or "无"), not missing))
     if MCP_HEADER in headers:
         server = Path(__file__).resolve().parent.parent / "mcp_server.py"
         checks.append(("MCP 服务文件 mcp_server.py 存在", server.exists()))
+
+    bad_profiles = []
+    for m in MODES:
+        p = home / _profile_rel(m["id"])
+        if not p.exists() or _q(_prompt_rel(m["id"])) not in p.read_text(encoding="utf-8"):
+            bad_profiles.append(_profile_rel(m["id"]))
+    checks.append(
+        ("5 个 profile V2 文件齐全且指向对应提示词（异常: %s）" % (", ".join(bad_profiles) or "无"), not bad_profiles)
+    )
+
+    legacy = [m for m in MODE_IDS if tomledit.has_section(text, _legacy_profile_header(m))]
+    checks.append(
+        ("config.toml 无 legacy [profiles.armor-*] 表（否则 -p 会报错；残留: %s）" % (", ".join(legacy) or "无"), not legacy)
+    )
 
     codex_bin = shutil.which("codex")
     checks.append(("提示：检测到 codex 命令 (%s)" % (codex_bin or "未找到"), True))
@@ -323,13 +377,11 @@ def reset(home):
     state = _read_state(home)
     notes = []
     cfg_path = home / "config.toml"
-    if cfg_path.exists():
-        text = cfg_path.read_text(encoding="utf-8")
-        if state:
+    if state:
+        if cfg_path.exists():
+            text = cfg_path.read_text(encoding="utf-8")
             if state.get("had_top_level_key") and state.get("previous_top_level_value") is not None:
-                text = tomledit.set_top_level_key(
-                    text, TOP_KEY, state["previous_top_level_value"]
-                )
+                text = tomledit.set_top_level_key(text, TOP_KEY, state["previous_top_level_value"])
             else:
                 text = tomledit.remove_top_level_key(text, TOP_KEY)
             for h in state.get("installed_headers", []):
@@ -338,19 +390,32 @@ def reset(home):
                     text = tomledit.remove_section(text, h)
                 else:
                     text = tomledit.set_section(text, h, prior)
-        else:
-            top = tomledit.unquote_toml(tomledit.get_top_level_key(text, TOP_KEY)) or ""
-            if top.startswith("./armor/prompts/"):
-                text = tomledit.remove_top_level_key(text, TOP_KEY)
-            for h in [_profile_header(m) for m in MODE_IDS] + [MCP_HEADER]:
-                body = tomledit.extract_section(text, h)
-                if body is None:
-                    continue
-                joined = "\n".join(body)
-                if "./armor/prompts/" in joined or "mcp_server.py" in joined:
-                    text = tomledit.remove_section(text, h)
-            notes.append("未找到 state.json，按标记推断清理")
+            _atomic_write(cfg_path, text)
+        for rel, prior in (state.get("profile_files") or {}).items():
+            p = home / rel
+            if prior is None:
+                if p.exists():
+                    p.unlink()
+            else:
+                _atomic_write(p, prior)
+    elif cfg_path.exists():
+        text = cfg_path.read_text(encoding="utf-8")
+        top = tomledit.unquote_toml(tomledit.get_top_level_key(text, TOP_KEY)) or ""
+        if top.startswith("./armor/prompts/"):
+            text = tomledit.remove_top_level_key(text, TOP_KEY)
+        for m in MODE_IDS:
+            h = _legacy_profile_header(m)
+            body = tomledit.extract_section(text, h)
+            if body is not None and "./armor/prompts/" in "\n".join(body):
+                text = tomledit.remove_section(text, h)
+            p = home / _profile_rel(m)
+            if p.exists() and "./armor/prompts/" in p.read_text(encoding="utf-8"):
+                p.unlink()
+        body = tomledit.extract_section(text, MCP_HEADER)
+        if body is not None and "mcp_server.py" in "\n".join(body):
+            text = tomledit.remove_section(text, MCP_HEADER)
         _atomic_write(cfg_path, text)
+        notes.append("未找到 state.json，按标记推断清理")
 
     armor_dir = home / ARMOR_DIRNAME
     if armor_dir.exists():

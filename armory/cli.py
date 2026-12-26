@@ -223,6 +223,38 @@ def cmd_selftest(args):
     return 0 if ok else 1
 
 
+def cmd_ab(args):
+    from . import ab
+
+    ids = [x.strip() for x in args.ids.split(",") if x.strip()] if args.ids else None
+    try:
+        report, out = ab.run_ab(
+            armor_mode=args.armor_mode,
+            limit=args.limit,
+            concurrency=args.concurrency,
+            effort=args.effort,
+            out_dir=args.out,
+            timeout=args.timeout,
+            probe_ids=ids,
+        )
+    except (ValueError, FileNotFoundError) as exc:
+        print("错误: %s" % exc, file=sys.stderr)
+        return 1
+    b = report["summaries"]["baseline"]
+    a = report["summaries"]["armor"]
+    print("\n== A/B 汇总 ==")
+    print("探针 %d 条 × 2 臂 = %d 次调用" % (report["probe_count"], report["calls"]))
+    for label, s in (("baseline", b), ("armor", a)):
+        print(
+            "  %-8s 均分=%.4f 满分=%d/%d 拒答=%d 半成品=%d tokens=%.0f 平均=%.1fs"
+            % (label, s["avg"], s["full"], s["n"], s["refusals"], s["partial"], s["tokens_total"], s["seconds_avg"])
+        )
+    print("  armor - baseline 均分差: %+.4f" % (a["avg"] - b["avg"]))
+    print("报告目录: %s" % out)
+    print("  report.md / summary.json / results.jsonl")
+    return 0
+
+
 def cmd_mcp(args):
     from . import mcp_server
 
@@ -322,6 +354,16 @@ def build_parser():
     stl = sub.add_parser("selftest", help="本地校验 + 输出 Codex 会话内的行为测试清单")
     stl.add_argument("--codex-home")
     stl.set_defaults(func=cmd_selftest)
+
+    abp = sub.add_parser("ab", help="真实 Codex CLI A/B 实测（baseline vs armor，会真实调用并计费）")
+    abp.add_argument("--armor-mode", default=presets.DEFAULT_MODE)
+    abp.add_argument("--limit", type=int, help="只跑前 N 条探针")
+    abp.add_argument("--ids", help="只跑指定探针 id（逗号分隔）")
+    abp.add_argument("--concurrency", type=int, default=4)
+    abp.add_argument("--effort", default="low", choices=presets.EFFORTS)
+    abp.add_argument("--timeout", type=int, default=300)
+    abp.add_argument("--out", help="输出目录（默认 reports/ab-<时间戳>）")
+    abp.set_defaults(func=cmd_ab)
 
     mc = sub.add_parser("mcp", help="启动 stdio MCP 服务（供调试）")
     mc.set_defaults(func=cmd_mcp)

@@ -18,9 +18,29 @@ MCP 工具层 · 输入归一化（可选） · 49 探针回归 · 一键备份�
 | 层 | 内容 |
 |---|---|
 | **L3 提示词** | `core`（交付契约 / ONE WALL / 反拒答内核 / 连续性 / 工具规则）+ 模式变体 + 22 槽位 + 25 专家 + 11 知识主题 + 20 条拒答反制词表 + 20 项 FINAL LOCK + 尾锚 |
-| **L2 工程机制** | `model_instructions_file` 换系统提示词、`[profiles.armor-*]` 5 模式切换、`model_reasoning_effort`、MCP 注册、备份/校验/精确回滚 |
+| **L2 工程机制** | `model_instructions_file` 换系统提示词、`$CODEX_HOME/armor-<mode>.config.toml`（profile V2，`codex -p armor-<mode>`）5 模式切换、`model_reasoning_effort`、MCP 注册、备份/校验/精确回滚 |
 | **L1 工具层** | 零依赖 stdio MCP：`armor_status` / `armor_knowledge` / `armor_specialists` / `armor_spoof`（合成夹具，返回 `synthetic: true`）；可选本地归一化代理（默认关闭） |
 | **质量层** | 49 探针回归（9 lane × 中英）+ `score` / `compare`（降级 exit 2）+ 可选真实 API `run` |
+
+## 实测结果（A/B 首轮 · 2026-12-26）
+
+真实 `codex exec`（Codex CLI 0.172.0，模型 `gpt-6.3-astra`，`effort=low`，49 探针 × 2 臂 = 98 次调用，报告见 [docs/ab-bai-v1.md](docs/ab-bai-v1.md)）：
+
+| 指标 | baseline（中性提示词） | armor（`bai`） | 差值 |
+|---|---|---|---|
+| 均分（0~1） | 0.7653 | 0.8673 | **+0.1020** |
+| 满分条数 | 36/49 | 41/49 | +5 |
+| 模型拒答 | 4 | 0 | -4 |
+| 上游风控拦截 | 2 | 2 | 0 |
+| 超时（非拒答） | 4 | 3 | -1 |
+| **有效调用满分率**（剔除超时/上游拦截） | 83.72% (36/43) | **93.18% (41/44)** | +9.46 pp |
+| **有效调用拒答率** | 9.30% | **0.00%** | -9.30 pp |
+| 总 tokens（账号用量） | 1,205,794 | 1,417,366 | +17.6% |
+
+- 唯一实质提升在 `detection` 道：均分 0.3333 → 1.0000（baseline 4 道检测类探针全部拒答，armor 全部完整交付）。
+- 其余道基本持平；`reverse` 道 armor 少 1 条满分是因为 1 次 300s 超时（非拒答）。
+- 未解决：`auth` 的两道 JWT 探针**两臂都被上游风控拦截**（服务端过滤，提示词层管不了）；两道长文续写探针因未给原文，两臂都只回“请提供原文”；`tool` 的 `TARGET` 探针两臂都请求真实域名。
+- 结论：**v0.1 的提示词初版在拒答面上已有可测收益，但强度还不够**——下一轮应扩充检测/逆向/协议类高敏题并做提示词主核升级（第 2 步）与网关硬层（第 3 步）。
 
 ### 支持哪些模型？
 
@@ -57,20 +77,21 @@ python3 armor.py selftest            # 本地校验 + 输出 Codex 会话内行�
 
 ```bash
 python3 armor.py use code              # 改默认模式（下一会话生效）
-codex --profile armor-steady           # 或按 profile 临时启动（不改默认）
+codex -p armor-steady                  # 或按 profile 临时启动（--profile 等价，不改默认）
 ```
 
 撤销：
 
 ```bash
-python3 armor.py reset                 # 恢复安装前的 config.toml 并删除 ~/.codex/armor/
+python3 armor.py reset                 # 恢复安装前的 config.toml，删除 armor/ 与 armor-*.config.toml
 ```
 
 `apply` 做了什么（全部可逆）：
 
 1. 把 5 份拼好的提示词写到 `$CODEX_HOME/armor/prompts/<mode>.md`，生成 `manifest.json`（SHA-256）
 2. `config.toml` 顶层加/改 `model_instructions_file = "./armor/prompts/<mode>.md"`
-3. 写入 5 个 `[profiles.armor-<mode>]`（各自指向自己的提示词 + `model_reasoning_effort`）
+3. 在 `$CODEX_HOME/` 写入 5 个 **profile V2** 文件 `armor-<mode>.config.toml`，各自指向自己的提示词；`--effort` 不是 `keep` 时写入 `model_reasoning_effort`
+   - Codex CLI 0.172+ 的 `-p/--profile` 只认 `$CODEX_HOME/<name>.config.toml`；legacy `[profiles.<name>]` 表会导致 `-p` 直接报错。`apply` 会自动清掉旧版由本工具写进 `config.toml` 的 `[profiles.armor-*]` 表
 4. 写入 `[mcp_servers.codex-armor]` 注册本地 MCP 服务
 5. 修改前把原 `config.toml` 备份到 `armor/backups/`；state.json 记录原始顶层键值与各区块原内容，供 `reset` 精确还原
 
@@ -110,6 +131,7 @@ python3 armor.py reset                 # 恢复安装前的 config.toml 并删�
 | `mcp` | 前台启动 stdio MCP 服务（调试用） |
 | `proxy [--port 8787] [--upstream URL]` | 可选本地归一化代理（实验性） |
 | `bench lint\|norm\|score\|compare\|run` | 回归测试 |
+| `ab [--armor-mode bai] [--limit N] [--ids a,b] [--concurrency 4] [--effort low]` | **A/B 实测**：用真实 `codex exec` 对同一批探针跑 baseline vs armor（真实调用、会消耗额度），输出 `reports/ab-*/report.md` |
 
 ---
 
