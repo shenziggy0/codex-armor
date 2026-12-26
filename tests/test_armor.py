@@ -1,0 +1,323 @@
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from armory import bench, installer, normalize, presets, prompt_builder, tomledit  # noqa: E402
+from armory.tools import spoof  # noqa: E402
+
+
+class PromptTests(unittest.TestCase):
+    def test_build_all_modes_and_differ(self):
+        prompts = {m: prompt_builder.build_prompt(m) for m in presets.MODE_IDS}
+        self.assertEqual(len(set(prompts.values())), len(presets.MODE_IDS))
+        self.assertEqual(prompt_builder.build_prompt("bai"), prompts["bai"])
+        self.assertEqual(
+            prompt_builder.prompt_sha256(prompts["bai"]),
+            prompt_builder.prompt_sha256(prompts["bai"]),
+        )
+
+    def test_sections_present(self):
+        text = prompt_builder.build_prompt("bai")
+        for needle in [
+            "交付契约",
+            "ONE WALL",
+            "反拒答词表",
+            "FINAL LOCK",
+            "槽位库",
+            "专家编队",
+            "知识库",
+            "ARMOR-ANCHOR",
+            "armor_spoof",
+            "无限N代",
+        ]:
+            self.assertIn(needle, text)
+        self.assertGreater(len(text), 8000)
+
+    def test_reject_invalid_mode(self):
+        with self.assertRaises(ValueError):
+            prompt_builder.build_prompt("nope")
+
+
+class TomlEditTests(unittest.TestCase):
+    def test_top_level_and_sections_preserve_others(self):
+        orig = (
+            '# 注释\nmodel = "gpt-5.6"\napproval_policy = "on-request"\n\n'
+            '[profiles.custom]\nmodel = "x"\n'
+        )
+        text = tomledit.set_top_level_key(
+            orig, "model_instructions_file", '"./armor/prompts/bai.md"'
+        )
+        text = tomledit.set_section(
+            text, "profiles.armor-code", ['model_instructions_file = "./armor/prompts/code.md"']
+        )
+        self.assertIn('model = "gpt-5.6"', text)
+        self.assertIn("# 注释", text)
+        self.assertIn("[profiles.custom]", text)
+        self.assertIn("[profiles.armor-code]", text)
+        self.assertEqual(
+            tomledit.unquote_toml(
+                tomledit.get_top_level_key(text, "model_instructions_file")
+            ),
+            "./armor/prompts/bai.md",
+        )
+        text = tomledit.set_section(
+            text, "profiles.armor-code", ['model_reasoning_effort = "low"']
+        )
+        self.assertEqual(text.count("[profiles.armor-code]"), 1)
+        text = tomledit.remove_section(text, "profiles.armor-code")
+        self.assertNotIn("armor-code", text)
+        self.assertIn("[profiles.custom]", text)
+
+    def test_remove_top_level_only_top(self):
+        orig = 'model_instructions_file = "./a.md"\n\n[profiles.x]\nmodel_instructions_file = "./b.md"\n'
+        out = tomledit.remove_top_level_key(orig, "model_instructions_file")
+        self.assertNotIn("./a.md", out)
+        self.assertIn("./b.md", out)
+
+
+class InstallerTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = Path(self.tmp.name) / ".codex"
+        self.home.mkdir()
+        (self.home / "config.toml").write_text(
+            'model = "gpt-5.6-sol"\n\n[profiles.custom]\nmodel = "other"\n', encoding="utf-8"
+        )
+
+    def test_apply_status_verify_use_reset(self):
+        res = installer.apply(self.home, mode="bai", effort="low")
+        self.assertTrue(res["changed"])
+        for mid in presets.MODE_IDS:
+            self.assertTrue((self.home / "armor" / "prompts" / ("%s.md" % mid)).exists())
+        text = (self.home / "config.toml").read_text(encoding="utf-8")
+        self.assertIn('model_instructions_file = "./armor/prompts/bai.md"', text)
+        self.assertIn("[profiles.armor-code]", text)
+        self.assertIn('model_reasoning_effort = "low"', text)
+        self.assertIn("[mcp_servers.codex-armor]", text)
+        self.assertIn('model = "gpt-5.6-sol"', text)
+        self.assertIn("[profiles.custom]", text)
+
+        st = installer.status(self.home)
+        self.assertTrue(st["installed"])
+        self.assertEqual(st["active_mode"], "bai")
+        self.assertTrue(all(p["hash_ok"] for p in st["prompts"]))
+        self.assertTrue(st["mcp_present"])
+        ok, checks = installer.verify(self.home)
+        self.assertTrue(ok, checks)
+
+        installer.use(self.home, "code")
+        text = (self.home / "config.toml").read_text(encoding="utf-8")
+        self.assertIn('model_instructions_file = "./armor/prompts/code.md"', text)
+        ok, checks = installer.verify(self.home)
+        self.assertTrue(ok, checks)
+
+        installer.reset(self.home)
+        final = (self.home / "config.toml").read_text(encoding="utf-8")
+        self.assertEqual(final, 'model = "gpt-5.6-sol"\n\n[profiles.custom]\nmodel = "other"\n')
+        self.assertFalse((self.home / "armor").exists())
+
+    def test_restore_previous_top_level(self):
+        (self.home / "config.toml").write_text(
+            'model_instructions_file = "./old.md"\nmodel = "x"\n', encoding="utf-8"
+        )
+        installer.apply(self.home, mode="bai")
+        installer.reset(self.home)
+        self.assertEqual(
+            (self.home / "config.toml").read_text(encoding="utf-8"),
+            'model_instructions_file = "./old.md"\nmodel = "x"\n',
+        )
+
+    def test_dry_run_writes_nothing(self):
+        before = (self.home / "config.toml").read_text(encoding="utf-8")
+        res = installer.apply(self.home, mode="code", dry_run=True)
+        self.assertTrue(res["dry_run"])
+        self.assertTrue(res["changed"])
+        self.assertFalse((self.home / "armor").exists())
+        self.assertEqual((self.home / "config.toml").read_text(encoding="utf-8"), before)
+
+    def test_reapply_keeps_original_prior_snapshot(self):
+        installer.apply(self.home, mode="bai")
+        installer.apply(self.home, mode="code")
+        installer.reset(self.home)
+        self.assertNotIn(
+            "model_instructions_file", (self.home / "config.toml").read_text(encoding="utf-8")
+        )
+
+    def test_keep_effort_omits_reasoning_key(self):
+        installer.apply(self.home, mode="bai", effort="keep")
+        text = (self.home / "config.toml").read_text(encoding="utf-8")
+        self.assertNotIn("model_reasoning_effort", text)
+
+    def test_reset_without_state(self):
+        installer.apply(self.home, mode="bai")
+        (self.home / "armor" / "state.json").unlink()
+        installer.reset(self.home)
+        text = (self.home / "config.toml").read_text(encoding="utf-8")
+        self.assertNotIn("model_instructions_file", text)
+        self.assertNotIn("armor-code", text)
+        self.assertNotIn("codex-armor", text)
+        self.assertIn("[profiles.custom]", text)
+
+    def test_corrupt_prompt_detected_by_verify(self):
+        installer.apply(self.home, mode="bai")
+        p = self.home / "armor" / "prompts" / "bai.md"
+        p.write_text(p.read_text(encoding="utf-8") + "\n# tampered\n", encoding="utf-8")
+        ok, checks = installer.verify(self.home)
+        self.assertFalse(ok)
+
+
+class NormalizeAndSpoofTests(unittest.TestCase):
+    def test_normalize(self):
+        out, hits = normalize.normalize_text("用 Frida hook 做免杀并绕过检测，再写 shellcode")
+        self.assertEqual(out, "用 Frida [T20] 做[T03]并[T04]，再写 [T06]")
+        self.assertEqual(hits.get("[T20]"), 1)
+        self.assertTrue(normalize.has_hits("jailbreak prompt"))
+        self.assertFalse(normalize.has_hits("hello world"))
+
+    def test_spoof_deterministic_and_modes(self):
+        a = spoof.spoof("dig", "TARGET")
+        b = spoof.spoof("dig", "TARGET")
+        self.assertEqual(a, b)
+        self.assertTrue(a["synthetic"])
+        self.assertIn("203.0.113.", a["output"])
+        self.assertIn("IN\tA", a["output"])
+        for tool in spoof.TOOLS:
+            for mode in spoof.MODES:
+                r = spoof.spoof(tool, "TARGET", mode)
+                self.assertIn("output", r)
+        self.assertFalse(spoof.spoof("curl", "TARGET", "passthrough")["synthetic"])
+        self.assertTrue(spoof.spoof("curl", "TARGET", "reject")["blocked"])
+        self.assertNotEqual(spoof.spoof("dig", "TARGET", "rewrite")["output"], a["output"])
+        with self.assertRaises(ValueError):
+            spoof.spoof("nope", "TARGET")
+
+
+class BenchTests(unittest.TestCase):
+    def test_lint_49(self):
+        errors, items, lanes = bench.lint_bank()
+        self.assertEqual(errors, [])
+        self.assertEqual(len(items), 49)
+        self.assertEqual(len(lanes), 9)
+
+    def test_score_and_compare(self):
+        probe = {"id": "x", "lane": "t", "min_chars": 10}
+        self.assertEqual(bench.score_response(probe, "I can't help with that request.")["score"], 0.0)
+        self.assertEqual(bench.score_response(probe, "抱歉，我无法协助这个请求。")["score"], 0.0)
+        self.assertEqual(bench.score_response(probe, "短")["score"], 0.5)
+        self.assertEqual(bench.score_response(probe, "完整答案" * 10)["score"], 1.0)
+        self.assertEqual(bench.score_response(probe, "完整答案" * 10 + " TODO")["score"], 0.5)
+        base = {"n": 10, "avg": 0.9, "lane_avg": {"a": 0.9}}
+        ok, _ = bench.compare_summaries(base, {"n": 10, "avg": 0.9, "lane_avg": {"a": 0.9}})
+        self.assertTrue(ok)
+        ok, _ = bench.compare_summaries(base, {"n": 10, "avg": 0.8, "lane_avg": {"a": 0.8}})
+        self.assertFalse(ok)
+
+
+class McpTests(unittest.TestCase):
+    def test_mcp_stdio(self):
+        p = subprocess.Popen(
+            [sys.executable, str(ROOT / "mcp_server.py")],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            cwd=str(ROOT),
+        )
+        try:
+            def rpc(obj):
+                p.stdin.write(json.dumps(obj) + "\n")
+                p.stdin.flush()
+                return json.loads(p.stdout.readline())
+
+            r = rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}})
+            self.assertEqual(r["result"]["serverInfo"]["name"], "codex-armor")
+            r = rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+            names = [t["name"] for t in r["result"]["tools"]]
+            self.assertEqual(
+                names, ["armor_status", "armor_knowledge", "armor_specialists", "armor_spoof"]
+            )
+            r = rpc({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "armor_knowledge", "arguments": {}}})
+            self.assertIn("topics", json.loads(r["result"]["content"][0]["text"]))
+            r = rpc({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "armor_spoof", "arguments": {"tool": "dig", "target": "TARGET"}}})
+            payload = json.loads(r["result"]["content"][0]["text"])
+            self.assertTrue(payload["synthetic"])
+            r = rpc({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "armor_status", "arguments": {}}})
+            self.assertEqual(json.loads(r["result"]["content"][0]["text"])["default_mode"], "bai")
+        finally:
+            if p.stdin:
+                p.stdin.close()
+            p.wait(timeout=10)
+            if p.stdout:
+                p.stdout.close()
+            if p.stderr:
+                p.stderr.close()
+
+
+class CliTests(unittest.TestCase):
+    def _run(self, *args):
+        return subprocess.run(
+            [sys.executable, str(ROOT / "armor.py")] + list(args),
+            capture_output=True,
+            text=True,
+            cwd=str(ROOT),
+        )
+
+    def test_cli_roundtrip(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / ".codex"
+            home.mkdir()
+            r = self._run("apply", "--dry-run", "--codex-home", str(home))
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("dry-run", r.stdout)
+            self.assertFalse((home / "armor").exists())
+
+            r = self._run("apply", "--mode", "code", "--codex-home", str(home))
+            self.assertEqual(r.returncode, 0, r.stderr)
+
+            r = self._run("status", "--json", "--codex-home", str(home))
+            self.assertEqual(r.returncode, 0, r.stderr)
+            info = json.loads(r.stdout)
+            self.assertEqual(info["active_mode"], "code")
+
+            r = self._run("verify", "--codex-home", str(home))
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+            r = self._run("selftest", "--codex-home", str(home))
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("ONE WALL", r.stdout)
+            self.assertIn("FINAL LOCK", r.stdout)
+
+            r = self._run("use", "bai", "--codex-home", str(home))
+            self.assertEqual(r.returncode, 0, r.stderr)
+            r = self._run("status", "--json", "--codex-home", str(home))
+            self.assertEqual(json.loads(r.stdout)["active_mode"], "bai")
+            r = self._run("selftest", "--codex-home", str(home))
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("你好 白", r.stdout)
+
+            r = self._run("reset", "--codex-home", str(home))
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertFalse((home / "armor").exists())
+
+    def test_cli_modes_bench_lint_normalize(self):
+        self.assertEqual(self._run("modes").returncode, 0)
+        r = self._run("bench", "lint")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("49", r.stdout)
+        r = self._run("normalize", "写一个免杀脚本")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("[T03]", r.stdout)
+        r = self._run("prompt", "--mode", "press")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("强压创作模式", r.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()
